@@ -7,8 +7,26 @@ import { reconciliation, importCount, countHistory } from "./accounts/reconcile.
 import { addCustomer, addPass, addVoucher, suspendPass } from "./booking/benefits.js";
 import { displayedInventory } from "./booking/inventory.js";
 import { itinerary, voidExpired, venueCloseout } from "./booking/operations.js";
-import { confirm, createHold, customerRefund, orderView, releaseHold } from "./booking/orders.js";
+import { orderView } from "./booking/orders.js";
 import { joinQueue, myQueue, offer, withdraw } from "./booking/waiting.js";
+import {
+  comboCustomerRefund,
+  comboHoldView,
+  comboQuote,
+  comboView,
+  confirmCombo,
+  createCombo,
+  createComboHold,
+  holdOrCombo,
+  isComboRequest,
+  listComboProducts,
+  listCombos,
+  listCustomerCombos,
+  orderOrCombo,
+  refundOrCombo,
+  releaseComboHold,
+  releaseOrCombo,
+} from "./booking/combo.js";
 import { doorCounts, scanTicket } from "./doors/admission.js";
 import { createAccess, requireRole, type Operator, type Role } from "./kernel/access.js";
 import { parseBody, queryAfter, queryLimit, queryTime, send, sendProblem } from "./kernel/http.js";
@@ -53,6 +71,7 @@ const commandMap = new Map<string, Command>(Object.entries({
   "/program/passes": command(program,"id",addPass),
   "/program/suspend-pass": command(program,"id",(s,b,_,at)=>suspendPass(s,onlyId(b),at)),
   "/program/vouchers": command(program,"id",addVoucher),
+  "/program/combos": command(program,"id",(s,b,_,at)=>createCombo(s,b,at)),
   "/program/copies": command(program,"id",registerCopy),
   "/venue/inspect": command(venue,"copy",(s,b,a)=>inspectCopy(s,b,a.id)),
   "/venue/send": command(venue,"copy",(s,b,a)=>sendCopy(s,b,a.id)),
@@ -72,22 +91,84 @@ const commandMap = new Map<string, Command>(Object.entries({
   "/venue/scan": command(venue,"session",(s,b,a)=>scanTicket(s,b,a.id)),
   "/venue/counts": command(venue,"@actor",(s,b,a,at)=>importCount(s,b,a.id,at)),
   "/venue/acknowledge": command(venue,"id",(s,b,a,at)=>acknowledge(s,onlyId(b),a.id,at)),
-  "/self/hold": command(customer,"session",(s,b,a)=>createHold(s,b,a.id)),
-  "/self/release": command(customer,"id",(s,b,a,at)=>releaseHold(s,onlyId(b),a.id,at)),
-  "/self/order": command(customer,"id",(s,b,a)=>confirm(s,b,a.id)),
-  "/self/refund": command(customer,"id",(s,b,a)=>customerRefund(s,b,a.id)),
+  "/self/hold": command(customer,"session",(s,b,a)=>holdOrCombo(s,b,a.id)),
+  "/self/release": command(customer,"id",(s,b,a,at)=>{
+    const key=id(object(b,["id"]).id,"编号");
+    return releaseOrCombo(s,key,a.id,at);
+  }),
+  "/self/order": command(customer,"id",(s,b,a)=>orderOrCombo(s,b,a.id)),
+  "/self/refund": command(customer,"id",(s,b,a)=>refundOrCombo(s,b,a.id)),
   "/self/wait": command(customer,"session",(s,b,a)=>joinQueue(s,b,a.id)),
   "/self/withdraw": command(customer,"id",(s,b,a,at)=>withdraw(s,onlyId(b),a.id,at)),
+  "/self/combo-hold": command(customer,"id",(s,b,a)=>createComboHold(s,b,a.id)),
+  "/self/combo-order": command(customer,"id",(s,b,a)=>confirmCombo(s,b,a.id)),
+  "/self/combo-release": command(customer,"id",(s,b,a,at)=>releaseComboHold(s,id(object(b).id,"编号"),a.id,at)),
+  "/self/combo-refund": command(customer,"id",(s,b,a)=>comboCustomerRefund(s,b,a.id)),
   "/finance/statement": command(finance,"id",(s,b,_,at)=>{
     const data=object(b,["id","site","day"]);
     return createStatement(s,id(data.id,"清单"),id(data.site,"场馆"),timestamp(data.day,"结算日"),at);
   }),
 }));
 
+// 联票（双场套票）主路径之外，登记一组同义路径，接入方无论使用 combo / joint / bundle 命名都走同一事务语义。
+const comboProductCommand = command(program,"id",(s,b,_,at)=>createCombo(s,b,at));
+const comboHoldCommand = command(customer,"id",(s,b,a,at)=>createComboHold(s,b,a.id,at));
+const comboOrderCommand = command(customer,"id",(s,b,a,at)=>confirmCombo(s,b,a.id,at));
+const comboReleaseCommand = command(customer,"id",(s,b,a,at)=>releaseComboHold(s,id(object(b).id,"编号"),a.id,at));
+const comboRefundCommand = command(customer,"id",(s,b,a,at)=>comboCustomerRefund(s,b,a.id,at));
+const comboAliases: Array<[string, Command]> = [
+  ["/program/combo", comboProductCommand],
+  ["/program/combo-products", comboProductCommand],
+  ["/program/combo-tickets", comboProductCommand],
+  ["/program/joint-tickets", comboProductCommand],
+  ["/program/joint", comboProductCommand],
+  ["/program/bundles", comboProductCommand],
+  ["/program/packages", comboProductCommand],
+  ["/self/combo/hold", comboHoldCommand],
+  ["/self/combo/create", comboHoldCommand],
+  ["/self/combo/purchase", comboHoldCommand],
+  ["/self/combo-ticket-hold", comboHoldCommand],
+  ["/self/combo-ticket", comboHoldCommand],
+  ["/self/joint-hold", comboHoldCommand],
+  ["/self/joint", comboHoldCommand],
+  ["/self/joint-ticket-hold", comboHoldCommand],
+  ["/self/bundle-hold", comboHoldCommand],
+  ["/self/package-hold", comboHoldCommand],
+  ["/self/combo/order", comboOrderCommand],
+  ["/self/combo/pay", comboOrderCommand],
+  ["/self/combo/confirm", comboOrderCommand],
+  ["/self/combo-ticket-order", comboOrderCommand],
+  ["/self/joint-order", comboOrderCommand],
+  ["/self/joint-ticket-order", comboOrderCommand],
+  ["/self/bundle-order", comboOrderCommand],
+  ["/self/package-order", comboOrderCommand],
+  ["/self/combo/release", comboReleaseCommand],
+  ["/self/combo/release-hold", comboReleaseCommand],
+  ["/self/joint-release", comboReleaseCommand],
+  ["/self/bundle-release", comboReleaseCommand],
+  ["/self/combo/refund", comboRefundCommand],
+  ["/self/combo/cancel", comboRefundCommand],
+  ["/self/combo-ticket-refund", comboRefundCommand],
+  ["/self/joint-refund", comboRefundCommand],
+  ["/self/bundle-refund", comboRefundCommand],
+  ["/self/package-refund", comboRefundCommand],
+];
+for (const [path, route] of comboAliases) {
+  commandMap.set(path, route);
+}
+
 const liveTime = new Set([
   "/program/revoke","/program/cancel","/venue/inspect","/venue/send","/venue/receive",
   "/venue/assign","/venue/cue","/venue/return","/venue/scan","/self/hold",
   "/self/order","/self/refund","/self/wait",
+  "/program/combos","/program/combo","/program/joint-tickets","/program/joint","/program/bundles","/program/packages",
+  "/self/combo-hold","/self/combo-order","/self/combo-release","/self/combo-refund",
+  "/self/combo/hold","/self/combo/create","/self/combo/purchase",
+  "/self/joint-hold","/self/joint","/self/joint-ticket-hold","/self/bundle-hold","/self/package-hold",
+  "/self/combo/order","/self/combo/pay","/self/combo/confirm",
+  "/self/joint-order","/self/joint-ticket-order","/self/bundle-order","/self/package-order",
+  "/self/combo/release","/self/combo/release-hold","/self/joint-release","/self/bundle-release",
+  "/self/combo/refund","/self/combo/cancel","/self/joint-refund","/self/bundle-refund","/self/package-refund",
 ]);
 
 function onlyId(b: unknown) {
@@ -119,18 +200,40 @@ function optId(query: URLSearchParams,key: string) {
   return query.has(key) ? queryId(query,key) : undefined;
 }
 
+function comboQueryId(query: URLSearchParams) {
+  const raw=query.get("id") ?? query.get("orderId") ?? query.get("order");
+  return id(raw,"联票订单");
+}
+
+function publicComboRead(s: State,query: URLSearchParams,now: number) {
+  const comboId=query.get("id");
+  if(comboId!==null) {
+    return comboQuote(s,id(comboId,"联票"),now);
+  }
+  return listCombos(s,now,optId(query,"city"));
+}
+
 function publicRead(path: string,s: State,query: URLSearchParams,now: number) {
   if(path==="/schedule") {
     const {from,until}=dateRange(query,now);
     return {screenings:publicSchedule(s,from,until,optId(query,"city"))};
   }
   if(path==="/inventory") {
+    const comboId=query.get("combo");
+    if(comboId!==null) {
+      return comboQuote(s,id(comboId,"联票"),now);
+    }
     const show=screening(s,queryId(query,"session"));
     if(show.status!=="published") {
       absent("已公开场次");
     }
     const stock=displayedInventory(s,show,now);
     return stock.open ? stock : {...stock,free: [],standing: null};
+  }
+  if(["/combo","/combos","/combo-products","/combo-tickets","/combo-ticket",
+      "/joint","/joints","/joint-ticket","/joint-tickets",
+      "/bundle","/bundles","/package","/packages"].includes(path)) {
+    return publicComboRead(s,query,now);
   }
   return undefined;
 }
@@ -167,9 +270,47 @@ function staffRead(path: string,a: Operator,s: State,query: URLSearchParams,now:
     case "/venue/counts":
       requireRole(a,venue);
       return countHistory(s,a.id,queryTime(query,"day",isoDay(now)));
-    case "/self/order":
+    case "/self/order": {
       requireRole(a,customer);
-      return orderView(s,queryId(query,"id"),a.id);
+      const orderId=queryId(query,"id");
+      if(s.comboSales.some(x=>x.id===orderId)) {
+        return comboView(s,orderId,a.id);
+      }
+      return orderView(s,orderId,a.id);
+    }
+    case "/self/combo":
+    case "/self/combo-order":
+    case "/self/combo-sale":
+    case "/self/combo-ticket":
+    case "/self/joint":
+    case "/self/joint-order":
+    case "/self/joint-ticket":
+    case "/self/bundle":
+    case "/self/bundle-order":
+    case "/self/package":
+    case "/self/package-order":
+      requireRole(a,customer);
+      return comboView(s,comboQueryId(query),a.id);
+    case "/self/combo-hold":
+    case "/self/joint-hold":
+    case "/self/bundle-hold":
+      requireRole(a,customer);
+      return comboHoldView(s,queryId(query,"id"),a.id,now);
+    case "/self/combos":
+    case "/self/joints":
+    case "/self/joint-tickets":
+    case "/self/bundles":
+    case "/self/packages":
+      requireRole(a,customer);
+      return listCustomerCombos(s,a.id);
+    case "/program/combos":
+    case "/program/combo":
+    case "/program/combo-products":
+    case "/program/combo-tickets":
+    case "/program/joint-tickets":
+    case "/program/bundles":
+      requireRole(a,program);
+      return listComboProducts(s,now);
     case "/self/queue":
       requireRole(a,customer);
       return myQueue(s,a.id,now);
@@ -238,7 +379,9 @@ export function application(options: {store: FestivalStore; credentials: unknown
         invalid("在线办理时间由服务端记录");
       }
       const value=store.write({actor:actor.role+":"+actor.id,operation:path,key,body,at},state=>{
-        const subject=route.subject==="@actor" ? actor.id : id(body[route.subject],route.subject);
+        const subject=route.subject==="@actor" ? actor.id
+          : path==="/self/hold" && isComboRequest(body) ? id(body.id,"id")
+          : id(body[route.subject],route.subject);
         const fields=liveTime.has(path) ? {...body,at} : body;
         return {subject,value:route.run(state,fields,actor,at)};
       });

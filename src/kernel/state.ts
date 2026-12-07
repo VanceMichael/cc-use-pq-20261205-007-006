@@ -173,6 +173,93 @@ export interface Scan {
   firstScan: string | null;
 }
 
+/** 联票产品中一场的冻结归属：建品时按两场单票价比例分摊整包价，此后不随单票调价变化。 */
+export interface ComboLegQuote {
+  session: string;
+  /** 每张（每人）分摊到本场的包价现金（人民币分） */
+  share: number;
+  /** 建品时该场单场票价快照 */
+  listPrice: number;
+}
+
+export interface Combo {
+  id: string;
+  title: string;
+  theme: string;
+  /** 联票每人总价（人民币分） */
+  price: number;
+  /** 两场单票价之和（建品快照） */
+  listTotal: number;
+  /** 一起购买的优惠额（每人）= listTotal - price */
+  discount: number;
+  legs: [ComboLegQuote, ComboLegQuote];
+  createdAt: number;
+}
+
+export interface ComboHoldLeg {
+  session: string;
+  /** 对应的普通预留编号（s.holds） */
+  hold: string;
+  seats: string[];
+  /** 每人分摊额 */
+  share: number;
+  /** 本腿小计 = quantity * share */
+  subtotal: number;
+  /** 本腿承担的券补贴 */
+  discount: number;
+}
+
+export interface ComboHold {
+  id: string;
+  combo: string;
+  customer: string;
+  at: number;
+  expires: number;
+  quantity: number;
+  voucher: string | null;
+  /** 整包毛额 = quantity * combo.price */
+  total: number;
+  /** 券补贴合计 */
+  discount: number;
+  /** 应付现金合计 */
+  paid: number;
+  status: "held" | "consumed" | "released" | "expired";
+  legs: ComboHoldLeg[];
+}
+
+export interface ComboSaleLeg {
+  session: string;
+  hold: string;
+  /** 对应的普通订单编号（s.orders） */
+  order: string;
+  seats: string[];
+  share: number;
+  subtotal: number;
+  discount: number;
+  /** 本腿实收现金 */
+  paid: number;
+  /** 购票时锁定的取消退款现金额（= paid），后续任何调价都不改变 */
+  refund: number;
+}
+
+export interface ComboSale {
+  id: string;
+  hold: string;
+  combo: string;
+  customer: string;
+  at: number;
+  quantity: number;
+  total: number;
+  discount: number;
+  paid: number;
+  paymentReference: string | null;
+  voucher: string | null;
+  status: "active" | "refunded" | "partial_refunded";
+  refundedAt: number | null;
+  refundReason: string | null;
+  legs: ComboSaleLeg[];
+}
+
 export interface State {
   formatVersion: number;
   revision: number;
@@ -194,6 +281,9 @@ export interface State {
   copies: Copy[];
   deliveries: Delivery[];
   assignments: Assignment[];
+  combos: Combo[];
+  comboHolds: ComboHold[];
+  comboSales: ComboSale[];
 }
 
 export function newState(): State {
@@ -218,5 +308,8 @@ export function newState(): State {
     copies: [],
     deliveries: [],
     assignments: [],
+    combos: [],
+    comboHolds: [],
+    comboSales: [],
   };
 }
